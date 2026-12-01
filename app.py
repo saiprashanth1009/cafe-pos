@@ -114,6 +114,8 @@ def init(con):
             con.execute("ALTER TABLE kots ADD COLUMN kind TEXT NOT NULL DEFAULT 'kot'")
         if "direct" not in {r[1] for r in con.execute("PRAGMA table_info(items)")}:
             con.execute("ALTER TABLE items ADD COLUMN direct INTEGER NOT NULL DEFAULT 0")  # ready to serve: skips the kitchen
+        if "bill_note" not in cols:  # staff note on a bill: shown in Reports, never printed
+            con.execute("ALTER TABLE orders ADD COLUMN bill_note TEXT")
         if "tip" not in cols:  # tip added on top of the bill (no GST on it), kept apart from sales
             con.execute("ALTER TABLE orders ADD COLUMN tip INTEGER NOT NULL DEFAULT 0")
         if "who" not in {r[1] for r in con.execute("PRAGMA table_info(audit)")}:
@@ -991,7 +993,8 @@ def bill_order(con, d):
             "cgst = ?, sgst = ?, round_off = ?, tip = ?, total = ? WHERE id = ? AND status = 'open'",
             (day, t, day, payment, sub, disc, dis, tax_pct, cgst, sgst, ro, tip, total, oid)).rowcount:
         raise ValueError("order is not open")
-    con.execute("UPDATE orders SET table_no = ? WHERE id = ?", (o["table_no"], oid))  # split part: back on its table
+    con.execute("UPDATE orders SET table_no = ?, bill_note = ? WHERE id = ?",  # split part: back on its table
+                (o["table_no"], str(d.get("bill_note") or "").strip()[:300] or None, oid))
     con.executemany("INSERT INTO payments(order_id, method, amount) VALUES(?, ?, ?)", [(oid, m, a) for m, a in pays])
     b = get_order(con, oid)
     if dis:
@@ -2097,7 +2100,10 @@ def selftest():
         burger = con.execute("SELECT id FROM items WHERE name = 'Classic Veg Burger'").fetchone()[0]
         kt = send_kot(con, {"order": {"type": "takeaway"}, "lines": [{"id": burger, "qty": 1}]})
         r0 = report(con, {"day": [business_day(con)]})
-        bt = bill_order(con, {"order_id": kt["order_id"], "payment": "UPI", "tip": "20"})
+        bt = bill_order(con, {"order_id": kt["order_id"], "payment": "UPI", "tip": "20", "bill_note": "regular, pays monthly"})
+        assert bt["bill_note"] == "regular, pays monthly"
+        assert "regular" not in bill_ticket(bt, settings(con), 32).decode("ascii", "ignore")  # never printed
+        assert any(x.get("bill_note") == "regular, pays monthly" for x in report(con, {"day": [bt["day"]]})["bills"])
         assert bt["tip"] == 2000 and bt["total"] == bt["subtotal"] + bt["cgst"] + bt["sgst"] + 2000
         r1 = report(con, {"day": [business_day(con)]})
         assert r1["tips"] - r0["tips"] == 2000 and r1["net"] - r0["net"] == bt["total"] - 2000
