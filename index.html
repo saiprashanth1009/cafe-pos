@@ -340,9 +340,6 @@ nav .who{color:#fff;border:1px solid #fff3;font-size:14px}
   <div id="payRows" class="paylines"></div>
   <div class="row wrap" style="justify-content:flex-start;gap:6px"><button type="button" id="addPay">+ Split payment</button>
     <span class="mute">Split equally:</span><button type="button" data-eq="2">÷2</button><button type="button" data-eq="3">÷3</button><button type="button" data-eq="4">÷4</button></div>
-  <div id="cashBox" class="row wrap" style="justify-content:flex-start;gap:8px" hidden>
-    <label style="flex-direction:row;align-items:center;gap:6px;margin:0">Cash received ₹<input id="bcash" type="number" min="0" step="1" inputmode="decimal" style="width:120px" placeholder="e.g. 500"></label>
-    <b id="cashChange"></b></div>
   <div id="payLeft" class="big" style="font-size:16px"></div>
   <label>Note <small class="mute">(only in Reports, never printed)</small><input id="bnote" maxlength="300" autocomplete="off" placeholder="e.g. regular customer, paid later"></label>
   <div class="row"><button type="button" data-close>Back</button><span style="flex:1"></span>
@@ -808,13 +805,13 @@ function calc(lines, disc, tip = 0) {  // preview only - mirrors totals() in app
   return {sub, dis, cgst: g, sgst: g, ro: 0, tip, total: sub - dis + 2 * g + tip};  // no round-off: charged to the paisa
 }
 // pays: [{method, amount}] in paise. One row = the whole bill; more rows = split payment / split between people.
-let pays = [], picked = new Set(), billTotal = 0;
+let pays = [], picked = new Set(), billTotal = 0, received = null;  // received: cash handed over (one Cash payment)
 $('#billBtn').onclick = () => once(async () => {
   // anything still in the cart goes to the kitchen first, so the bill matches what was ordered
   if (!await needWhere()) return;
   if (!await sendKot() || !online) return alert('No connection to the POS - the items are queued for the kitchen, but billing needs the connection. Try again in a moment.');
   if (!cur) return;
-  discMode = '%'; $('#bdisc').value = 0; $('#btip').value = ''; $('#bcash').value = ''; $('#bnote').value = ''; $('#billTitle').textContent = 'Bill · ' + orderTitle(cur);
+  discMode = '%'; $('#bdisc').value = 0; $('#btip').value = ''; received = null; $('#bnote').value = ''; $('#billTitle').textContent = 'Bill · ' + orderTitle(cur);
   picked = new Set(cur.lines.map(l => l.id)); pays = [{method: 'UPI', amount: 0}];  // most customers pay by UPI
   $('#splitBox').open = false;
   $('#billLines').innerHTML = cur.lines.map(l => `<label><input type="checkbox" data-line="${l.id}" checked> ${l.qty} × ${esc(l.name)}
@@ -838,28 +835,30 @@ function renderPays() {  // rebuilds the rows - only on add/remove/split, so typ
   const one = pays.length === 1;
   $('#payRows').innerHTML = pays.map((p, i) => `<div class="payrow">
       <select data-m="${i}">${PAYMENTS.map(m => `<option ${m === p.method ? 'selected' : ''}>${m}</option>`).join('')}</select>
-      <input data-a="${i}" type="number" min="0" step="0.01" inputmode="decimal" value="${p.amount / 100}" ${one ? 'disabled' : ''} aria-label="Amount ₹">
+      <input data-a="${i}" type="number" min="0" step="0.01" inputmode="decimal" value="${(one && received !== null ? received : p.amount) / 100}"
+        ${one && p.method !== 'Cash' ? 'disabled' : ''} aria-label="${one && p.method === 'Cash' ? 'Cash received ₹' : 'Amount ₹'}">
       ${one ? '<span></span>' : `<button type="button" class="x" data-rm="${i}" aria-label="Remove payment">✕</button>`}</div>`).join('');
   payLeft();
 }
 function payLeft() {
   if (pays.length === 1) {
     pays[0].amount = billTotal;
-    const inp = $('#payRows input'); if (inp) inp.value = billTotal / 100;
+    const inp = $('#payRows input');
+    if (inp && (pays[0].method !== 'Cash' || received === null) && document.activeElement !== inp) inp.value = billTotal / 100;
   }
   const left = billTotal - pays.reduce((a, p) => a + p.amount, 0);
   const cashDue = pays.filter(p => p.method === 'Cash').reduce((a, p) => a + p.amount, 0);
   // more cash typed than the bill (e.g. a ₹500 note for ₹300): the extra is change, not an error
-  const over = left < 0 && cashDue >= -left ? -left : 0;
-  $('#payLeft').textContent = over ? `Change to give back: ${money(over)}` : !left ? '' : left > 0 ? `${money(left)} still to pay` : `${money(-left)} more than the bill`;
-  $('#payLeft').style.color = over ? 'var(--ok)' : left ? 'var(--acc)' : '';
-  $('#cashBox').hidden = !cashDue || over > 0;
-  const got = Math.round((+$('#bcash').value || 0) * 100);
-  $('#cashChange').textContent = !got ? '' : got >= cashDue ? `Change to give back: ${money(got - cashDue)}` : `${money(cashDue - got)} short`;
-  $('#cashChange').style.color = got && got < cashDue ? 'var(--acc)' : 'var(--ok)';
-  $('#billOk').disabled = $('#billPrint').disabled = (!!left && !over) || !picked.size;
+  let over = left < 0 && cashDue >= -left ? -left : 0;
+  let short = 0;
+  if (pays.length === 1 && pays[0].method === 'Cash' && received !== null) {  // one cash payment: the box is the cash received
+    over = Math.max(0, received - billTotal); short = Math.max(0, billTotal - received);
+  }
+  $('#payLeft').textContent = short ? `${money(short)} short` : over ? `Change to give back: ${money(over)}`
+    : !left ? '' : left > 0 ? `${money(left)} still to pay` : `${money(-left)} more than the bill`;
+  $('#payLeft').style.color = short ? 'var(--acc)' : over ? 'var(--ok)' : left ? 'var(--acc)' : '';
+  $('#billOk').disabled = $('#billPrint').disabled = !!short || (!!left && !over) || !picked.size;
 }
-$('#bcash').oninput = () => payLeft();
 function paysToSend() {  // the change goes back to the customer: cash rows only count what the bill needs
   let over = pays.reduce((a, p) => a + p.amount, 0) - billTotal;
   return pays.map(p => {
@@ -869,17 +868,19 @@ function paysToSend() {  // the change goes back to the customer: cash rows only
 }
 $('#payRows').oninput = e => {
   const i = e.target.dataset.a ?? e.target.dataset.m; if (i === undefined) return;
-  if (e.target.dataset.a !== undefined) {
+  if (e.target.dataset.a !== undefined && pays.length === 1) {  // one Cash payment: what the customer handed over
+    received = e.target.value === '' ? null : Math.round((parseFloat(e.target.value) || 0) * 100);
+  } else if (e.target.dataset.a !== undefined) {
     pays[i].amount = Math.round((parseFloat(e.target.value) || 0) * 100);
     const last = pays.length - 1;
     if (+i < last) {  // "₹500 cash, rest by UPI": the last row takes whatever is left
       pays[last].amount = Math.max(0, billTotal - pays.slice(0, last).reduce((a, p) => a + p.amount, 0));
       document.querySelector(`#payRows [data-a="${last}"]`).value = pays[last].amount / 100;
     }
-  } else pays[i].method = e.target.value;
+  } else { pays[i].method = e.target.value; received = null; if (pays.length === 1) return renderPays() }
   payLeft();
 };
-$('#payRows').onclick = e => { const i = e.target.closest('[data-rm]')?.dataset.rm; if (i !== undefined) { pays.splice(+i, 1); renderPays() } };
+$('#payRows').onclick = e => { const i = e.target.closest('[data-rm]')?.dataset.rm; if (i !== undefined) { pays.splice(+i, 1); received = null; renderPays() } };
 $('#addPay').onclick = () => {
   const left = billTotal - pays.reduce((a, p) => a + p.amount, 0);
   if (pays.length === 1) { pays[0].amount = 0; if (pays[0].method === 'UPI') pays[0].method = 'Cash'; pays.push({method: 'UPI', amount: billTotal}) }  // e.g. type the cash, UPI takes the rest
