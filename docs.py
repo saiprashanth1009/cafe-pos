@@ -40,9 +40,9 @@ class Canvas:
     """Same calls as the ESC/POS Ticket (line / row / rule), drawn as a picture."""
     rupee = "₹"
 
-    def __init__(self, width=640, size=24, mono=False, logo=True):
+    def __init__(self, width=640, size=24, mono=False, logo=True, pad=None):
         self.w, self.size, self.mono, self.logo, self.ops = width, size, mono, logo, []
-        self.pad = max(12, width // 19)
+        self.pad = max(12, width // 19) if pad is None else pad
 
     def line(self, s="", bold=False, center=False, big=False):
         self.ops.append(("line", str(s), bold, center, big))

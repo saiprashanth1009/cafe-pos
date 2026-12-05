@@ -1614,9 +1614,10 @@ def print_job(con, d):
             b = order_out(con, r)
             what = f"bill {b['bill_label']}"
         data = bill_ticket(b, s, w)
-        if docs and s.get("logo_print", "1") == "1":  # picture with the faded logo (58 mm = 384 dots, 80 mm = 576)
+        if docs:  # printed as a picture: big letters (and the faded logo if on). 58 mm = 384 dots, 80 mm = 576
             dots = 384 if w == 32 else 576
-            img = fill_bill(docs.Canvas(dots, 22 if w == 32 else 28, mono=True), b, s).image()
+            img = fill_bill(docs.Canvas(dots, 32 if w == 32 else 40, mono=True, logo=s.get("logo_print", "1") == "1",
+                                        pad=8 if w == 32 else 12), b, s).image()
             data = docs.escpos_raster(img, cut=w >= 48)
     elif d.get("day"):
         if not (can(d, "reports") or can(d, "close_day")):
@@ -2177,7 +2178,7 @@ def selftest():
         with con:
             con.execute("UPDATE settings SET value = '0' WHERE key = 'logo_print'")
         raw = base64.b64decode(print_job(con, {"bill": bt["id"], "phone": True})["escpos"])
-        assert b"\x1dv0" not in raw and b"Tip" in raw  # logo off: plain text receipt as before
+        assert b"\x1dv0" in raw  # logo off: still a picture (big letters), just no logo
         assert doc_path("bill", bt["id"], bt).parts[-3:] == ("Bills", bt["day"][:7], f"bill-{bt['bill_label']}.pdf")
         assert doc_path("day", "2026-11-27").parts[-3:] == ("DailyReports", "2026-11", "day-report-2026-11-27.pdf")
     snap = sqlite3.connect(":memory:")
