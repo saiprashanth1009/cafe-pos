@@ -343,6 +343,7 @@ nav .who{color:#fff;border:1px solid #fff3;font-size:14px}
   <div id="payLeft" class="big" style="font-size:16px"></div>
   <label>Note <small class="mute">(only in Reports, never printed)</small><input id="bnote" maxlength="300" autocomplete="off" placeholder="e.g. regular customer, paid later"></label>
   <div class="row"><button type="button" data-close>Back</button><span style="flex:1"></span>
+    <button type="button" id="billDraft" title="Print the bill for the customer to check - not billed yet">Print</button>
     <button class="ok" id="billOk" value="noprint">Bill</button><button class="ok" id="billPrint" value="print">Bill &amp; print</button></div>
 </form></dialog>
 
@@ -858,6 +859,7 @@ function payLeft() {
     : !left ? '' : left > 0 ? `${money(left)} still to pay` : `${money(-left)} more than the bill`;
   $('#payLeft').style.color = short ? 'var(--acc)' : over ? 'var(--ok)' : left ? 'var(--acc)' : '';
   $('#billOk').disabled = $('#billPrint').disabled = !!short || (!!left && !over) || !picked.size;
+  $('#billDraft').disabled = !picked.size;
 }
 function paysToSend() {  // the change goes back to the customer: cash rows only count what the bill needs
   let over = pays.reduce((a, p) => a + p.amount, 0) - billTotal;
@@ -900,15 +902,25 @@ $('#billLines').onchange = e => {
 $('#bdisc').oninput = renderBill;
 $('#btip').oninput = renderBill;
 $('#discMode').onclick = e => { const b = e.target.closest('button'); if (b) { discMode = b.dataset.mode; renderBill(); $('#bdisc').focus() } };
+function billBody() {
+  const v = +$('#bdisc').value || 0;
+  return {order_id: cur.id, ...(discMode === '₹' ? {discount_amt: v} : {discount_pct: v}),
+    ...(picked.size < cur.lines.length ? {line_ids: [...picked]} : {}), tip: $('#btip').value || 0};
+}
+$('#billDraft').onclick = () => once(async () => {  // the bill to check before paying: the order stays open
+  if (!picked.size) return;
+  const draft = billBody();
+  if (directPrint({draft})) return;
+  printReceipt(await api('/api/orders/draft', draft));
+});
 $('#billForm').onsubmit = e => {
   e.preventDefault();
   const print = e.submitter?.value !== 'noprint';  // most customers don't want a receipt
   once(async () => {
     const v = +$('#bdisc').value || 0;
-    const body = {order_id: cur.id, ...(discMode === '₹' ? {discount_amt: v} : {discount_pct: v}),
-      ...(picked.size < cur.lines.length ? {line_ids: [...picked]} : {}),
+    const body = {...billBody(),
       ...(pays.length > 1 ? {payments: paysToSend().map(p => ({method: p.method, amount: (p.amount / 100).toFixed(2)}))} : {payment: pays[0].method}),
-      tip: $('#btip').value || 0, bill_note: $('#bnote').value};
+      bill_note: $('#bnote').value};
     let typed;
     if (v && !can('discount')) {  // someone allowed to give discounts approves it here
       const a = await askConfirmPin(`Give a discount of ${discMode === '%' ? v + '%' : '₹' + v} on ${orderTitle(cur)}?`,
@@ -935,14 +947,16 @@ function directPrint(job) {  // true = printed without the print dialog
   return false;
 }
 function printReceipt(b) {
-  if (directPrint({bill: b.id})) return;
+  if (!b.draft && directPrint({bill: b.id})) return;
   const h = +b.tax_pct / 2, when = new Date(b.billed).toLocaleString('en-IN', {dateStyle: 'short', timeStyle: 'short'});
   $('#receipt').innerHTML = (S.logo_print !== '0' ? '<img class="wm" src="/logo-watermark.png" alt="">' : '') + '<div class="rc">'
     + `<div class="c"><b class="big">${esc(S.name)}</b>`
     + (S.address ? '<br>' + esc(S.address) : '') + (S.phone ? '<br>Ph: ' + esc(S.phone) : '')
     + (S.gstin ? '<br>GSTIN: ' + esc(S.gstin) : '') + (S.fssai ? '<br>FSSAI: ' + esc(S.fssai) : '')
-    + (h ? '<br><b>TAX INVOICE</b>' : '<br><b>BILL</b>') + (b.voided ? '<br><b>*** VOID - NOT PAYABLE ***</b>' : '') + '</div><hr>'
-    + row('Bill No: ' + esc(b.bill_label), when) + row(TYPE[b.type] + (b.table_no ? ' · Table ' + b.table_no : ''), 'Paid: ' + esc(b.payment))
+    + (h ? '<br><b>TAX INVOICE</b>' : '<br><b>BILL</b>') + (b.voided ? '<br><b>*** VOID - NOT PAYABLE ***</b>' : '')
+    + (b.draft ? '<br>(not paid yet)' : '') + '</div><hr>'
+    + row(b.draft ? 'Date:' : 'Bill No: ' + esc(b.bill_label), when)
+    + row(TYPE[b.type] + (b.table_no ? ' · Table ' + b.table_no : ''), b.draft ? '' : 'Paid: ' + esc(b.payment))
     + (b.customer || b.phone ? `<div>${esc(b.customer)} ${esc(b.phone)}</div>` : '') + (b.address ? `<div>${esc(b.address)}</div>` : '')
     + '<hr>' + b.lines.map(l => row(`${esc(l.name)}<br>&nbsp; ${l.qty} × ${money(l.price)}`, money(l.qty * l.price))).join('')
     + '<hr>' + row('Subtotal', money(b.subtotal)) + (b.discount ? row(+b.discount_pct ? `Discount (${b.discount_pct}%)` : 'Discount', '−' + money(b.discount)) : '')

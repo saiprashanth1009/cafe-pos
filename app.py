@@ -1006,6 +1006,33 @@ def bill_order(con, d):
     return b
 
 
+def draft_bill(con, d):
+    """The bill as it would print right now (discount, tip, ticked items), without billing it: a check for the
+    customer before they pay. Nothing is saved."""
+    o = con.execute("SELECT * FROM orders WHERE id = ? AND status = 'open'", (int(d["order_id"]),)).fetchone()
+    if not o:
+        raise ValueError("order is not open")
+    b = order_out(con, o)
+    pick = {int(x) for x in d.get("line_ids") or []}
+    if pick:
+        b["lines"] = [l for l in b["lines"] if l["id"] in pick]
+    if not b["lines"]:
+        raise ValueError("order has no items")
+    lines = [(l["price"], l["qty"]) for l in b["lines"]]
+    tax_pct, disc, amt_ = settings(con)["tax_pct"], check_pct(d.get("discount_pct")), paise(d.get("discount_amt") or 0)
+    if amt_:
+        disc = "0"
+        if not 0 < amt_ <= sum(p * q for p, q in lines):
+            raise ValueError("rupee discount must be more than 0 and not more than the bill")
+    sub, dis, cgst, sgst, ro, total = totals(lines, disc, tax_pct, amt_)
+    tip = paise(d.get("tip") or 0)
+    if not 0 <= tip <= 5000000:
+        raise ValueError("tip must be between 0 and 50,000")
+    b.update(draft=True, bill_label="-", billed=now(), payment="", subtotal=sub, discount_pct=disc, discount=dis,
+             tax_pct=tax_pct, cgst=cgst, sgst=sgst, round_off=ro, tip=tip, total=total + tip, payments=[])
+    return b
+
+
 def void_bill(con, d):
     """Cancel a printed bill (wrong items, wrong table...). It keeps its number for GST but leaves the totals.
     With reopen, the same items come back as an open order to correct and bill again."""
@@ -1361,10 +1388,13 @@ def fill_bill(t, b, s):
     t = header(t, s).line("TAX INVOICE" if taxed else "BILL", bold=True, center=True)
     if b.get("voided"):
         t.line("*** VOID - NOT PAYABLE ***", bold=True, center=True)
+    if b.get("draft"):
+        t.line("(not paid yet)", center=True)
     t.rule()
-    t.row("Bill No:", b["bill_label"]).row("Date:", datetime.fromisoformat(b["billed"]).strftime("%d/%m/%y %I:%M %p"))
+    when = datetime.fromisoformat(b["billed"]).strftime("%d/%m/%y %I:%M %p")
+    t.row("Date:", when) if b.get("draft") else t.row("Bill No:", b["bill_label"]).row("Date:", when)
     t.row({"dine_in": f"Dine-in, Table {b['table_no']}", "takeaway": "Takeaway", "delivery": "Delivery"}[b["type"]],
-          "Paid: " + b["payment"])
+          "" if b.get("draft") else "Paid: " + b["payment"])
     if b.get("customer") or b.get("phone"):
         t.line(f"{b.get('customer') or ''} {b.get('phone') or ''}".strip())
     if b.get("address"):
@@ -1572,12 +1602,18 @@ def print_job(con, d):
     phone = d.get("phone")  # the phone prints it itself (RawBT app); just hand back the ESC/POS bytes
     if not phone and not (PORT_RE.fullmatch(port) or port.startswith(WIN_PREFIX)):
         raise ValueError("no printer chosen - pick one in Settings")
-    if d.get("bill"):
-        r = con.execute("SELECT * FROM orders WHERE id = ? AND status = 'billed'", (int(d["bill"]),)).fetchone()
-        if not r:
-            raise ValueError("bill not found")
-        b = order_out(con, r)
-        data, what = bill_ticket(b, s, w), f"bill {b['bill_label']}"
+    if d.get("bill") or d.get("draft"):
+        if d.get("draft"):
+            need_perm(d, "bill", "Printing a bill")
+            b = draft_bill(con, d["draft"])
+            what = f"unpaid bill for order #{b['id']}"
+        else:
+            r = con.execute("SELECT * FROM orders WHERE id = ? AND status = 'billed'", (int(d["bill"]),)).fetchone()
+            if not r:
+                raise ValueError("bill not found")
+            b = order_out(con, r)
+            what = f"bill {b['bill_label']}"
+        data = bill_ticket(b, s, w)
         if docs and s.get("logo_print", "1") == "1":  # picture with the faded logo (58 mm = 384 dots, 80 mm = 576)
             dots = 384 if w == 32 else 576
             img = fill_bill(docs.Canvas(dots, 22 if w == 32 else 28, mono=True), b, s).image()
@@ -1612,7 +1648,7 @@ GET = {"/api/state": state, "/api/kitchen": kitchen, "/api/report": report, "/ap
        "/api/inventory": inventory, "/api/money": money_list, "/api/doc": get_doc}
 POST = {"/api/items": save_item, "/api/items/delete": delete_item, "/api/settings": save_settings,
         "/api/orders/new": new_order, "/api/orders/kot": send_kot, "/api/orders/remove_line": remove_line,
-        "/api/orders/cancel": cancel_order, "/api/orders/bill": bill_order, "/api/kots/ready": kot_ready,
+        "/api/orders/cancel": cancel_order, "/api/orders/bill": bill_order, "/api/orders/draft": draft_bill, "/api/kots/ready": kot_ready,
         "/api/day/close": close_day, "/api/print": print_job, "/api/bills/void": void_bill, "/api/bills/refund": refund_bill,
         "/api/kots/undo": kot_undo, "/api/profiles/save": save_profile, "/api/profiles/delete": delete_profile,
         "/api/inventory/save": save_ingredient, "/api/inventory/delete": delete_ingredient, "/api/inventory/stock": stock_change,
@@ -1622,7 +1658,7 @@ POST = {"/api/items": save_item, "/api/items/delete": delete_item, "/api/setting
 ROUTE_PERMS = {"/api/kitchen": "kitchen", "/api/report": "reports", "/api/audit": "reports", "/api/backup": "settings",
                "/api/printers": "settings", "/api/dashboard": "dashboard", "/api/items": "menu", "/api/items/delete": "menu",
                "/api/settings": "settings", "/api/orders/new": "orders", "/api/orders/kot": "orders",
-               "/api/orders/remove_line": "remove_item", "/api/orders/cancel": "cancel", "/api/orders/bill": "bill",
+               "/api/orders/remove_line": "remove_item", "/api/orders/cancel": "cancel", "/api/orders/bill": "bill", "/api/orders/draft": "bill",
                "/api/kots/ready": "kitchen", "/api/kots/undo": "kitchen", "/api/day/close": "close_day",
                "/api/bills/void": "void_refund", "/api/bills/refund": "void_refund", "/api/profiles": "profiles",
                "/api/profiles/save": "profiles", "/api/profiles/delete": "profiles",
@@ -1755,6 +1791,10 @@ def selftest():
         send_kot(con, {"order_id": oid, "lines": [{"id": pid, "qty": 2}], "note": "less spicy"})
         k = kitchen(con, {})["kots"][0]
         assert k["lines"] == [{"name": "Paneer Tikka", "qty": 2}] and k["note"] == "less spicy"
+        dr = draft_bill(con, {"order_id": oid, "tip": "20"})  # Print before paying: same numbers, nothing saved
+        assert (dr["subtotal"], dr["total"], dr["draft"]) == (49900, 54396, True)
+        assert "(not paid yet)" in bill_ticket(dr, settings(con), 32).decode("ascii", "replace")
+        assert con.execute("SELECT status, tip FROM orders WHERE id = ?", (oid,)).fetchone()[:] == ("open", 0)
         b = bill_order(con, {"order_id": oid, "payment": "UPI", "discount_pct": 0})
         assert (b["bill_no"], b["subtotal"], b["cgst"], b["round_off"], b["total"]) == (1, 49900, 1248, 0, 52396)
         assert b["day_no"] == 1 and b["bill_label"] == bill_label(b["day"], 1)
