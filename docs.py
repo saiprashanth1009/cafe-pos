@@ -7,6 +7,11 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+try:
+    import qrcode  # UPI pay QR at the end of printed bills
+except ImportError:
+    qrcode = None
+
 RES = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
 LOGO = RES / "logo.png"          # artwork on a transparent background
 COLOUR_STRENGTH, MONO_STRENGTH = 0.48, 0.80   # how dark the faded logo is (approved on the sample receipt)
@@ -56,6 +61,13 @@ class Canvas:
         self.ops.append(("rule",))
         return self
 
+    def qr(self, data, caption=""):
+        if qrcode:
+            self.ops.append(("qr", data))
+            if caption:
+                self.line(caption, center=True)
+        return self
+
     def _wrap(self, s, f, width):
         words, out, cur = s.split(" "), [], ""
         for w in words:
@@ -91,6 +103,15 @@ class Canvas:
                     draw_list.append(("text", (indent, y), l, f, "la"))
                     draw_list.append(("text", (w - pad, y), r, f, "ra"))
                 y += int(f.size * 1.2) + gap // 2
+            elif op[0] == "qr":
+                q = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, border=2)
+                q.add_data(op[1])
+                q.make(fit=True)
+                box = max(2, int(w * 0.9) // (q.modules_count + 4))  # whole dots per module: sharp on thermal paper
+                pic = q.make_image(fill_color="black", back_color="white").get_image().convert("RGB")
+                pic = pic.resize((pic.width // q.box_size * box, pic.height // q.box_size * box), Image.NEAREST)
+                draw_list.append(("img", ((w - pic.width) // 2, y + gap), pic))
+                y += pic.height + gap * 2
             else:
                 y += gap
                 draw_list.append(("rule", y))
@@ -107,6 +128,8 @@ class Canvas:
             if it[0] == "text":
                 _, xy, s, f, anchor = it
                 d.text(xy, s, font=f, fill="black", anchor=anchor)
+            elif it[0] == "img":  # pasted over the faded logo, so it scans cleanly
+                img.paste(it[2], it[1])
             else:
                 d.line((pad, it[1], w - pad, it[1]), fill="black", width=max(1, sz // 12))
         return img

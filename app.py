@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 HERE = Path(__file__).parent
 FROZEN = getattr(sys, "frozen", False)           # running inside CafePOS.exe
@@ -31,9 +31,11 @@ DEFAULT_SETTINGS = {"name": "Guns & Roses Café", "address": "Kondapur, Hyderaba
                     "printer": "", "paper": "58",
                     "dark": "1",  # bold + double-strike every line: cheap 58 mm printers print very faint otherwise
                     "logo_print": "1",  # print bills as a picture with the logo faded in the background
+                    "upi_id": "", "upi_qr": "0",  # UPI ID (e.g. name@okhdfc) and whether printed bills end with a pay QR
                     "pin": os.environ.get("POS_PIN") or "1234",  # staff PIN; set POS_PIN when hosting so a fresh site never has 1234
                     "owner_pin": os.environ.get("POS_OWNER_PIN") or ""}  # blank = the staff PIN also has owner rights
 SECRET_SETTINGS = ("pin", "owner_pin", "pin_key")
+UPI_RE = re.compile(r"[A-Za-z0-9._-]{2,256}@[A-Za-z0-9.-]{2,64}")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL,
@@ -410,9 +412,17 @@ def kitchen(con, q):
 
 
 def report(con, q):
-    day = q.get("day", [date.today().isoformat()])[0]
+    """One business day (?day=YYYY-MM-DD) or a whole month (?month=YYYY-MM)."""
+    month = (q.get("month") or [None])[0]
+    if month:
+        lo = date.fromisoformat(str(month)[:7] + "-01")  # ValueError if not a month
+        lo, hi, day = lo.isoformat(), ((lo + timedelta(days=32)).replace(day=1) - timedelta(days=1)).isoformat(), None
+    else:
+        day = q.get("day", [date.today().isoformat()])[0]
+        lo = hi = day
     every = [order_out(con, r) for r in con.execute(
-        "SELECT * FROM orders WHERE status = 'billed' AND day = ? ORDER BY COALESCE(day_no, bill_no) DESC", (day,))]
+        "SELECT * FROM orders WHERE status = 'billed' AND day BETWEEN ? AND ? ORDER BY day DESC, COALESCE(day_no, bill_no) DESC",
+        (lo, hi))]
     bills = [b for b in every if not b.get("voided")]  # voided bills keep their number but don't count
     pay, typ, items = {}, {}, {}
     for b in bills:
@@ -422,22 +432,28 @@ def report(con, q):
         for l in b["lines"]:
             qty, amt = items.get(l["name"], (0, 0))
             items[l["name"]] = (qty + l["qty"], amt + l["qty"] * l["price"])
-    refunds = [dict(r) for r in con.execute("SELECT * FROM refunds WHERE day = ? ORDER BY id", (day,))]
+    refunds = [dict(r) for r in con.execute("SELECT * FROM refunds WHERE day BETWEEN ? AND ? ORDER BY id", (lo, hi))]
     for r in refunds:  # by payment = what should be in the drawer / bank after refunds
         pay[r["method"]] = pay.get(r["method"], 0) - r["amount"]
     sums = {k: sum(b.get(k) or 0 for b in bills) for k in ("subtotal", "discount", "cgst", "sgst", "round_off", "tip", "total")}
     refunded = sum(r["amount"] for r in refunds)
     voided = [b for b in every if b.get("voided")]
     spent = {a: -v for a, v in con.execute("SELECT account, SUM(amount) FROM money WHERE kind = 'expense' AND deleted IS NULL "
-                                            "AND day = ? GROUP BY account", (day,))}
-    return {"day": day, "open": day == business_day(con), "count": len(bills),
-            "balances": balances(con, day), "expenses": {"cash": spent.get("cash", 0), "bank": spent.get("bank", 0)},
+                                            "AND day BETWEEN ? AND ? GROUP BY account", (lo, hi))}
+    by_day = {}
+    for x in bills:
+        by_day[x["day"]] = by_day.get(x["day"], 0) + x["total"] - (x.get("tip") or 0)
+    for r in refunds:
+        by_day[r["day"]] = by_day.get(r["day"], 0) - r["amount"]
+    out = {"month": month[:7]} if month else {"day": day}
+    return {**out, "open": (hi >= business_day(con)) if month else day == business_day(con), "count": len(bills),
+            "balances": balances(con, hi), "by_day": sorted(by_day.items()) if month else [], "expenses": {"cash": spent.get("cash", 0), "bank": spent.get("bank", 0)},
             "sums": sums, "refunds": refunded, "net": sums["total"] - sums["tip"] - refunded, "tips": sums["tip"],
             "voided": {"count": len(voided), "total": sum(b["total"] for b in voided)},
             "by_payment": pay, "by_type": typ,
             "items": sorted(([n, q, a] for n, (q, a) in items.items()), key=lambda x: -x[2]),
             "cancelled": con.execute("SELECT COUNT(*) FROM orders WHERE status = 'cancelled' "
-                                     "AND COALESCE(day, substr(created, 1, 10)) = ?", (day,)).fetchone()[0],
+                                     "AND COALESCE(day, substr(created, 1, 10)) BETWEEN ? AND ?", (lo, hi)).fetchone()[0],
             "bills": every}
 
 
@@ -532,6 +548,12 @@ def save_settings(con, d):
         raise ValueError("dark must be 0 or 1")
     if "logo_print" in d and str(d["logo_print"]) not in ("0", "1"):
         raise ValueError("logo_print must be 0 or 1")
+    if "upi_qr" in d and str(d["upi_qr"]) not in ("0", "1"):
+        raise ValueError("upi_qr must be 0 or 1")
+    if d.get("upi_id") and not UPI_RE.fullmatch(str(d["upi_id"]).strip()):
+        raise ValueError("UPI ID looks wrong - it should look like 9876543210@okhdfc")
+    if str(d.get("upi_qr")) == "1" and not str(d.get("upi_id", old.get("upi_id")) or "").strip():
+        raise ValueError("type the UPI ID to print the UPI QR")
     if "paper" in d and d["paper"] not in ("58", "80"):
         raise ValueError("paper must be 58 or 80 mm")
     changed = []
@@ -1092,6 +1114,8 @@ def close_day(con, d):
     audit(con, d, "close_day", amount=r["net"], detail=f"{day}: {r['count']} bills, next day {nxt}", day=day)
     log.info("DAY CLOSED %s: %d bills, net %s. Next business day: %s", day, r["count"], rs(r["net"]), nxt)
     save_doc_later("day", day)
+    if nxt[:7] != day[:7]:  # that was the month's last business day: save the month report too
+        save_doc_later("month", day[:7])
     if AFTER_CLOSE_DAY:  # e.g. Google Drive backup; a few seconds later, once this transaction is saved
         threading.Timer(5, AFTER_CLOSE_DAY).start()
     return {"report": r, "next": nxt}
@@ -1365,6 +1389,13 @@ class Ticket:
     def rule(self):
         return self.line("-" * self.w)
 
+    def qr(self, data, caption=""):
+        """ESC/POS 'GS ( k' QR code, centred (most thermal printers draw it themselves)."""
+        d = data.encode()
+        k = lambda fn, body: b"\x1d(k" + bytes([(len(body) + 2) & 255, (len(body) + 2) >> 8, 49, fn]) + body
+        self.out += b"\x1ba\x01" + k(65, b"2\x00") + k(67, b"\x06") + k(69, b"1") + k(80, b"0" + d) + k(81, b"0") + b"\n"
+        return self.line(caption, center=True) if caption else self
+
     def end(self, cut):
         self.out += b"\x1bd\x04" + (b"\x1dV\x01" if cut else b"")  # feed 4 lines (+ cut on 80 mm cutters)
         return bytes(self.out)
@@ -1378,11 +1409,18 @@ def header(t, s):
     return t
 
 
-def bill_ticket(b, s, w):
-    return fill_bill(Ticket(w, s.get("dark", "1") == "1"), b, s).end(cut=w >= 48)
+def bill_ticket(b, s, w, qr=False):
+    return fill_bill(Ticket(w, s.get("dark", "1") == "1"), b, s, qr).end(cut=w >= 48)
 
 
-def fill_bill(t, b, s):
+def upi_link(b, s):
+    """upi://pay link with the bill's amount filled in, for any UPI app (PhonePe, GPay, Paytm...)."""
+    note = f"Order {b['id']}" if b.get("draft") else f"Bill {b['bill_label']}"
+    return "upi://pay?" + urlencode({"pa": s["upi_id"].strip(), "pn": s["name"], "am": f"{b['total'] / 100:.2f}",
+                                     "cu": "INR", "tn": note}, quote_via=lambda v, *_: quote(v, safe="@"))  # "@" kept as is: some apps need it
+
+
+def fill_bill(t, b, s, qr=False):
     """The bill's lines, on a printer Ticket or a picture Canvas."""
     taxed = bool(b["cgst"] or b["sgst"] or Decimal(b["tax_pct"] or 0))
     t = header(t, s).line("TAX INVOICE" if taxed else "BILL", bold=True, center=True)
@@ -1419,6 +1457,8 @@ def fill_bill(t, b, s):
         t.rule()
     if s.get("footer"):
         t.line(s["footer"], center=True)
+    if qr and s.get("upi_qr") == "1" and (s.get("upi_id") or "").strip() and b["total"] > 0:
+        t.rule().qr(upi_link(b, s), f"Scan to pay {t.rupee}{amt(b['total'])}")
     return t
 
 
@@ -1427,10 +1467,14 @@ def day_ticket(r, s, w):
 
 
 def fill_day(t, r, s):
-    sm, h = r["sums"], Decimal(s["tax_pct"]) / 2
-    t = header(t, s).line("DAILY SALES REPORT", bold=True, center=True)
-    t.line(date.fromisoformat(r["day"]).strftime("%a %d %b %Y"), center=True)
-    t.line(("Day still open" if r["open"] else "Day closed") + " - printed " + datetime.now().strftime("%d/%m %I:%M %p"), center=True)
+    sm, h, month = r["sums"], Decimal(s["tax_pct"]) / 2, r.get("month")
+    t = header(t, s).line("MONTHLY SALES REPORT" if month else "DAILY SALES REPORT", bold=True, center=True)
+    if month:
+        t.line(date.fromisoformat(month + "-01").strftime("%B %Y"), center=True)
+        t.line(("Month not over yet" if r["open"] else "Month closed") + " - printed " + datetime.now().strftime("%d/%m %I:%M %p"), center=True)
+    else:
+        t.line(date.fromisoformat(r["day"]).strftime("%a %d %b %Y"), center=True)
+        t.line(("Day still open" if r["open"] else "Day closed") + " - printed " + datetime.now().strftime("%d/%m %I:%M %p"), center=True)
     t.rule().row("Bills", r["count"]).row("Cancelled orders", r["cancelled"]).rule()
     t.row("Gross", amt(sm["subtotal"])).row("Discounts", amt(-sm["discount"]))
     if sm["cgst"] or sm["sgst"]:
@@ -1450,6 +1494,12 @@ def fill_day(t, r, s):
     t.rule().line("By order type", bold=True)
     for k, v in r["by_type"].items():
         t.row({"dine_in": "Dine-in", "takeaway": "Takeaway", "delivery": "Delivery"}[k], amt(v))
+    if r.get("expenses") and (r["expenses"]["cash"] or r["expenses"]["bank"]):
+        t.rule().row("Expenses (cash)", amt(r["expenses"]["cash"])).row("Expenses (bank)", amt(r["expenses"]["bank"]))
+    if month:
+        t.rule().line("Sales by day", bold=True)
+        for d, v in r["by_day"]:
+            t.row(date.fromisoformat(d).strftime("%a %d %b"), amt(v))
     t.rule().line("Items sold", bold=True)
     for n, q, a in r["items"]:
         t.row(f"{q} x {n}", amt(a))
@@ -1465,6 +1515,9 @@ def doc_image(con, kind, key, mono=False, width=640, size=24, logo=True):
             raise ValueError("bill not found")
         b = order_out(con, r)
         return fill_bill(docs.Canvas(width, size, mono, logo), b, s).image(), f"bill-{b['bill_label']}", b
+    if kind == "month":
+        m = date.fromisoformat(str(key)[:7] + "-01").isoformat()[:7]
+        return fill_day(docs.Canvas(width, size, mono, logo), report(con, {"month": [m]}), s).image(), f"month-report-{m}", None
     day = str(key)
     date.fromisoformat(day)
     return fill_day(docs.Canvas(width, size, mono, logo), report(con, {"day": [day]}), s).image(), f"day-report-{day}", None
@@ -1483,6 +1536,10 @@ def get_doc(con, q):
         if not (can(q, "reports") or can(q, "close_day")):
             raise Forbidden("The day report needs a profile that may see reports")
         img, name, _ = doc_image(con, "day", q["day"][0])
+    elif "month" in q:
+        if not can(q, "reports"):
+            raise Forbidden("The month report needs a profile that may see reports")
+        img, name, _ = doc_image(con, "month", q["month"][0])
     else:
         raise ValueError("nothing to show")
     data = docs.encode(img, fmt)
@@ -1496,6 +1553,8 @@ def doc_path(kind, key, b=None):
     base = Path(DB).parent
     if kind == "bill":
         return base / "Bills" / b["day"][:7] / f"bill-{b['bill_label']}.pdf"
+    if kind == "month":
+        return base / "MonthlyReports" / f"month-report-{key}.pdf"
     return base / "DailyReports" / str(key)[:7] / f"day-report-{key}.pdf"
 
 
@@ -1521,6 +1580,12 @@ def save_doc_later(kind, key):
         threading.Timer(1.0, save_doc, (kind, key)).start()
 
 
+def finished_months(con):
+    """Months with bills that are over: the business day is already in a later month."""
+    return [r[0] for r in con.execute("SELECT DISTINCT substr(day, 1, 7) FROM orders WHERE status = 'billed' "
+                                      "AND substr(day, 1, 7) < ? ORDER BY 1", (business_day(con)[:7],))]
+
+
 def save_missing_docs():
     """At start: PDFs for every bill and every closed day that doesn't have one yet (e.g. from before v10)."""
     if not (docs and SAVE_DOCS):
@@ -1530,6 +1595,7 @@ def save_missing_docs():
         bills = [order_out(con, r) for r in con.execute("SELECT * FROM orders WHERE status = 'billed' ORDER BY id")]
         days = [r[0] for r in con.execute("SELECT DISTINCT day FROM orders WHERE status = 'billed' AND day < ? ORDER BY day",
                                           (business_day(con),))]
+        months = finished_months(con)
     finally:
         con.close()
     n = 0
@@ -1539,6 +1605,9 @@ def save_missing_docs():
     for d in days:
         if not doc_path("day", d).exists():
             n += bool(save_doc("day", d))
+    for m in months:  # only months that are over
+        if not doc_path("month", m).exists():
+            n += bool(save_doc("month", m))
     if n:
         log.info("Saved %d older bills / day reports as PDF in %s", n, Path(DB).parent)
 
@@ -1613,16 +1682,20 @@ def print_job(con, d):
                 raise ValueError("bill not found")
             b = order_out(con, r)
             what = f"bill {b['bill_label']}"
-        data = bill_ticket(b, s, w)
+        data = bill_ticket(b, s, w, qr=True)
         if docs:  # printed as a picture: big letters (and the faded logo if on). 58 mm = 384 dots, 80 mm = 576
             dots = 384 if w == 32 else 576
             img = fill_bill(docs.Canvas(dots, 32 if w == 32 else 40, mono=True, logo=s.get("logo_print", "1") == "1",
-                                        pad=8 if w == 32 else 12), b, s).image()
+                                        pad=8 if w == 32 else 12), b, s, qr=True).image()
             data = docs.escpos_raster(img, cut=w >= 48)
     elif d.get("day"):
         if not (can(d, "reports") or can(d, "close_day")):
             raise Forbidden("The day report needs a profile that may see reports")
         data, what = day_ticket(report(con, {"day": [str(d["day"])]}), s, w), f"day report {d['day']}"
+    elif d.get("month"):
+        if not can(d, "reports"):
+            raise Forbidden("The month report needs a profile that may see reports")
+        data, what = day_ticket(report(con, {"month": [str(d["month"])]}), s, w), f"month report {d['month']}"
     elif d.get("test"):
         t = header(Ticket(w, s.get("dark", "1") == "1"), s).line("Printer test", bold=True, center=True).rule()
         data, what = t.row("Paper", f"{s.get('paper')} mm").row("Printer", printer_label(port)[:w - 9] or "phone").row("Sample", amt(12345)).rule().end(w >= 48), "test page"
@@ -2181,6 +2254,40 @@ def selftest():
         assert b"\x1dv0" in raw  # logo off: still a picture (big letters), just no logo
         assert doc_path("bill", bt["id"], bt).parts[-3:] == ("Bills", bt["day"][:7], f"bill-{bt['bill_label']}.pdf")
         assert doc_path("day", "2026-11-27").parts[-3:] == ("DailyReports", "2026-11", "day-report-2026-11-27.pdf")
+        assert doc_path("month", "2026-11").parts[-2:] == ("MonthlyReports", "month-report-2026-11.pdf")
+        m = report(con, {"month": [bt["day"][:7]]})  # month report = every day of that month added up
+        d1 = report(con, {"day": [bt["day"]]})
+        assert m["month"] == bt["day"][:7] and m["count"] >= d1["count"] and m["by_day"] and "day" not in m
+        assert sum(v for _, v in m["by_day"]) == m["net"]
+        img = doc_image(con, "month", bt["day"][:7])[0]
+        assert img.width == 640 and img.height > 300
+        assert "MONTHLY SALES REPORT" in day_ticket(m, settings(con), 32).decode("ascii", "replace")
+        assert all(x < business_day(con)[:7] for x in finished_months(con))
+        # UPI QR: off by default; on = printed bills end with a QR holding the bill amount
+        plain = base64.b64decode(print_job(con, {"bill": bt["id"], "phone": True})["escpos"])
+        try:
+            save_settings(con, {"upi_qr": "1", "upi_id": ""})
+            raise AssertionError("QR without UPI ID")
+        except ValueError:
+            pass
+        for bad in ("not a upi id", "x@", "@hdfc"):
+            try:
+                save_settings(con, {"upi_id": bad})
+                raise AssertionError("bad UPI ID saved")
+            except ValueError:
+                pass
+        with con:
+            save_settings(con, {"upi_id": "9876543210@okhdfc", "upi_qr": "1"})
+        s2 = settings(con)
+        link = upi_link(bt, s2)
+        assert link.startswith("upi://pay?pa=9876543210@okhdfc&") and f"am={bt['total'] / 100:.2f}" in link and "cu=INR" in link
+        assert b"\x1d(k" in bill_ticket(bt, s2, 32, qr=True) and b"\x1d(k" not in bill_ticket(bt, s2, 32)
+        withqr = base64.b64decode(print_job(con, {"bill": bt["id"], "phone": True})["escpos"])
+        if docs.qrcode:
+            assert len(withqr) > len(plain) + 3000  # the QR picture adds rows
+        with con:
+            save_settings(con, {"upi_qr": "0"})
+        assert base64.b64decode(print_job(con, {"bill": bt["id"], "phone": True})["escpos"]) == plain
     snap = sqlite3.connect(":memory:")
     if hasattr(snap, "deserialize"):  # Python 3.11+
         snap.deserialize(backup(con, {}))

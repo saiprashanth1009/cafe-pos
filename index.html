@@ -192,7 +192,7 @@ nav .who{color:#fff;border:1px solid #fff3;font-size:14px}
 
 <section id="reports" hidden>
   <div class="bar wrap"><input id="rday" type="date" style="max-width:220px"><span id="dayTag" class="tag"></span>
-    <span style="flex:1"></span><button id="viewDay" type="button">View day report</button><button id="dayBtn" class="pri"></button></div>
+    <span style="flex:1"></span><button id="viewDay" type="button">View day report</button><button id="viewMonth" type="button">View month report</button><button id="dayBtn" class="pri"></button></div>
   <div id="rep"></div>
 </section>
 
@@ -1120,6 +1120,11 @@ $('#viewSave').onclick = () => once(async () => {
   } catch (e) { alert(e.message) }
 });
 $('#viewPrint').onclick = () => { $('#viewDlg').close(); viewing?.print?.() };
+$('#viewMonth').onclick = () => {  // the month of the date picked above
+  const m = ($('#rday').value || lastReport?.day || '').slice(0, 7); if (!m) return;
+  const name = new Date(m + '-01T12:00').toLocaleDateString('en-IN', {month: 'long', year: 'numeric'});
+  viewDoc('month=' + m, 'Month report · ' + name, () => { if (!directPrint({month: m})) alert('Choose a receipt printer in Settings to print the month report, or save it as PDF.') });
+};
 $('#viewDay').onclick = () => { const r = lastReport; if (r) viewDoc('day=' + r.day, 'Day report · ' + fmtDay(r.day), () => printDayReport(r)) };
 
 // ---------- inventory ----------
@@ -1323,12 +1328,14 @@ const FIELDS = [['name', 'Restaurant name'], ['address', 'Address'], ['phone', '
   ['tables', 'Number of dine-in tables'], ['footer', 'Receipt footer'],
   ['printer', 'Receipt printer (USB: plug it into the counter PC and press Connect in the CafePOS window; Bluetooth: pair it first)'],
   ['paper', 'Paper width'], ['dark', 'Print darkness'], ['logo_print', 'Logo on printed bills'],
+  ['upi_id', 'UPI ID for the pay QR (from your UPI QR, e.g. 9876543210@okhdfc)'], ['upi_qr', 'UPI QR at the end of printed bills'],
   ['owner_pin', 'New OWNER PIN, 6+ digits (blank = keep current). Only the owner can then change the menu, give discounts, cancel/void/refund, close the day and see reports.'],
   ['pin', 'New STAFF PIN, 6+ digits (blank = keep current). Staff take orders, bill and run the kitchen.']];
 const PINS = ['pin', 'owner_pin'];
 const fieldInput = k => k === 'printer' ? '<select name="printer"><option value="">No printer - use the print dialog</option></select>'
   : k === 'paper' ? '<select name="paper"><option value="58">58 mm (2 inch)</option><option value="80">80 mm (3 inch)</option></select>'
-  : k === 'logo_print' ? '<select name="logo_print"><option value="1">Faded logo in the background (the bill prints as a picture)</option><option value="0">No logo - plain text, fastest</option></select>'
+  : k === 'logo_print' ? '<select name="logo_print"><option value="1">Faded logo in the background (the bill prints as a picture)</option><option value="0">No logo</option></select>'
+  : k === 'upi_qr' ? '<select name="upi_qr"><option value="1">On - print a QR with the bill amount filled in</option><option value="0">Off</option></select>'
   : k === 'dark' ? '<select name="dark"><option value="1">Dark (bold) - easier to read on small printers</option><option value="0">Normal</option></select>'
   : `<input name="${k}" ${PINS.includes(k) ? 'type="password" inputmode="numeric"' : ''} autocomplete="off">`;
 $('#setForm').innerHTML = FIELDS.map(([k, l]) => `<label>${l}${fieldInput(k)}</label>`).join('')
