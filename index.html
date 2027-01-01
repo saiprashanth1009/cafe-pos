@@ -68,6 +68,11 @@ main>section{padding:12px 16px}
 .kot.late{border-top-color:var(--acc)}
 .kot ul{padding-left:0;list-style:none;font-size:18px;margin:10px 0}
 .kot li{padding:4px 0;border-bottom:1px dashed var(--line)}
+.kot li.tick{display:flex;align-items:center;gap:10px;padding:8px 0;min-height:44px;cursor:pointer;user-select:none}
+.kot li.tick::before{content:"";flex:none;width:28px;height:28px;box-sizing:border-box;border:2px solid var(--mute,#888);border-radius:50%;
+  display:grid;place-items:center;font-size:17px;font-weight:700;line-height:1;color:#fff}
+.kot li.tick[aria-checked="true"]::before{content:"✓";background:var(--ok);border-color:var(--ok)}
+.kot li.tick[aria-checked="true"] span{text-decoration:line-through;opacity:.55}
 .kot .note{background:var(--busy);padding:6px 8px;border-radius:8px;margin-bottom:10px}
 .kot button{width:100%}
 .kot.done{border-top-color:var(--ok);opacity:.85}
@@ -969,10 +974,11 @@ function printReceipt(b) {
 }
 
 // ---------- kitchen ----------
+let ticks = 0, ticking = 0;  // a list fetched before the latest tap would show the old circle: skip it
 async function loadKitchen() {
-  const {kots, recent} = await api('/api/kitchen');
+  const before = ticks, {kots, recent} = await api('/api/kitchen');
   ringIfNew(kots);
-  if (view !== 'kitchen') return;
+  if (view !== 'kitchen' || before !== ticks || ticking) return;
   soundHint();
   const title = k => k.type === 'dine_in' ? 'Table ' + k.table_no : TYPE[k.type] + ' #' + k.order_id;
   const prev = !$('#recent').hidden;
@@ -988,13 +994,21 @@ async function loadKitchen() {
       <div class="row"><b style="font-size:20px">${k.type === 'dine_in' ? 'Table ' + k.table_no : TYPE[k.type] + ' #' + k.order_id}</b>
       <span class="mute">KOT ${k.id} · ${mins(k.created)} min</span></div>
       ${k.kind === 'note' ? '<p style="margin:10px 0 6px;font-weight:600">📝 New note for this order</p>'
-        : `<ul>${k.lines.map(l => `<li><b>${l.qty}</b> × ${esc(l.name)}</li>`).join('')}</ul>`}
+        : `<ul>${k.lines.map(l => `<li class="tick" role="checkbox" tabindex="0" aria-checked="${!!l.done}" data-item="${l.id}"><span><b>${l.qty}</b> × ${esc(l.name)}</span></li>`).join('')}</ul>`}
       ${k.note ? `<div class="note">${k.kind === 'note' ? '' : '📝 '}${esc(k.note)}</div>` : ''}
       <button class="ok" data-ready="${k.id}">${k.kind === 'note' ? 'Got it' : 'Mark ready'}</button></div>`).join('')
     || '<p class="mute">No pending orders.</p>';
 }
 $('#prevBtn').onclick = () => { $('#recent').hidden = !$('#recent').hidden; loadKitchen() };
+$('#kitchen').onkeydown = e => { if ((e.key === ' ' || e.key === 'Enter') && e.target.dataset.item) { e.preventDefault(); e.target.click() } };
 $('#kitchen').onclick = e => {
+  const li = e.target.closest('[data-item]');
+  if (li) {  // tick one finished item: shown at once, saved so it survives a refresh and shows on every kitchen screen
+    const done = li.getAttribute('aria-checked') !== 'true';
+    li.setAttribute('aria-checked', done);
+    ticks++; ticking++;
+    return api('/api/kots/item', {id: +li.dataset.item, done}).catch(() => {}).then(() => { ticking--; return loadKitchen() }).catch(() => {});
+  }
   const t = e.target.closest('button')?.dataset; if (!t) return;
   if (t.ready) once(async () => { await api('/api/kots/ready', {id: +t.ready}); await loadKitchen() });
   if (t.undo) once(async () => { await api('/api/kots/undo', {id: +t.undo}); await loadKitchen() });

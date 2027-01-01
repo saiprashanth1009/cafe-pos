@@ -2,6 +2,7 @@
 Run: python app.py      Self-check: python app.py test      Windows control window: python gui.py
 Only needs Python 3 - no packages. All data lives in pos.db: back it up."""
 import base64, csv, hashlib, hmac, json, logging, os, re, secrets, socket, sqlite3, sys, threading, time, unicodedata, webbrowser
+from functools import lru_cache
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -116,6 +117,8 @@ def init(con):
             con.execute("ALTER TABLE kots ADD COLUMN kind TEXT NOT NULL DEFAULT 'kot'")
         if "direct" not in {r[1] for r in con.execute("PRAGMA table_info(items)")}:
             con.execute("ALTER TABLE items ADD COLUMN direct INTEGER NOT NULL DEFAULT 0")  # ready to serve: skips the kitchen
+        if "done" not in {r[1] for r in con.execute("PRAGMA table_info(lines)")}:
+            con.execute("ALTER TABLE lines ADD COLUMN done INTEGER NOT NULL DEFAULT 0")  # ticked by the chef on the kitchen ticket
         if "bill_note" not in cols:  # staff note on a bill: shown in Reports, never printed
             con.execute("ALTER TABLE orders ADD COLUMN bill_note TEXT")
         if "tip" not in cols:  # tip added on top of the bill (no GST on it), kept apart from sales
@@ -403,7 +406,7 @@ def kitchen(con, q):
                 "SELECT k.id, k.created, k.ready_at, k.note, k.kind, k.order_id, o.type, o.table_no, o.customer FROM kots k "
                 f"JOIN orders o ON o.id = k.order_id WHERE {where} AND k.kind != 'served' AND o.status != 'cancelled' "
                 f"ORDER BY {order} {limit}"):
-            lines = [dict(l) for l in con.execute("SELECT name, qty FROM lines WHERE kot_id = ? ORDER BY id", (k["id"],))]
+            lines = [dict(l) for l in con.execute("SELECT id, name, qty, done FROM lines WHERE kot_id = ? ORDER BY id", (k["id"],))]
             if lines or k["kind"] == "note":  # every line removed -> nothing left to cook
                 out.append({**dict(k), "lines": lines})
         return out
@@ -695,6 +698,13 @@ def cancel_order(con, d):
 def kot_ready(con, d):
     con.execute("UPDATE kots SET status = 'ready', ready_at = ? WHERE id = ?", (now(), int(d["id"])))
     log.info("KOT %s ready", d["id"])
+    return {"ok": True}
+
+
+def kot_item(con, d):
+    """Chef ticks (or unticks) one item on a ticket. Only a memory aid: the ticket stays until "Mark ready"."""
+    if not con.execute("UPDATE lines SET done = ? WHERE id = ?", (1 if d.get("done") else 0, int(d["id"]))).rowcount:
+        raise ValueError("this item was removed from the order")
     return {"ok": True}
 
 
@@ -1724,7 +1734,7 @@ POST = {"/api/items": save_item, "/api/items/delete": delete_item, "/api/setting
         "/api/orders/new": new_order, "/api/orders/kot": send_kot, "/api/orders/remove_line": remove_line,
         "/api/orders/cancel": cancel_order, "/api/orders/bill": bill_order, "/api/orders/draft": draft_bill, "/api/kots/ready": kot_ready,
         "/api/day/close": close_day, "/api/print": print_job, "/api/bills/void": void_bill, "/api/bills/refund": refund_bill,
-        "/api/kots/undo": kot_undo, "/api/profiles/save": save_profile, "/api/profiles/delete": delete_profile,
+        "/api/kots/undo": kot_undo, "/api/kots/item": kot_item, "/api/profiles/save": save_profile, "/api/profiles/delete": delete_profile,
         "/api/inventory/save": save_ingredient, "/api/inventory/delete": delete_ingredient, "/api/inventory/stock": stock_change,
         "/api/recipes/save": save_recipe, "/api/money/expense": add_expense, "/api/money/add": add_money,
         "/api/money/delete": delete_money}
@@ -1733,7 +1743,7 @@ ROUTE_PERMS = {"/api/kitchen": "kitchen", "/api/report": "reports", "/api/audit"
                "/api/printers": "settings", "/api/dashboard": "dashboard", "/api/items": "menu", "/api/items/delete": "menu",
                "/api/settings": "settings", "/api/orders/new": "orders", "/api/orders/kot": "orders",
                "/api/orders/remove_line": "remove_item", "/api/orders/cancel": "cancel", "/api/orders/bill": "bill", "/api/orders/draft": "bill",
-               "/api/kots/ready": "kitchen", "/api/kots/undo": "kitchen", "/api/day/close": "close_day",
+               "/api/kots/ready": "kitchen", "/api/kots/undo": "kitchen", "/api/kots/item": "kitchen", "/api/day/close": "close_day",
                "/api/bills/void": "void_refund", "/api/bills/refund": "void_refund", "/api/profiles": "profiles",
                "/api/profiles/save": "profiles", "/api/profiles/delete": "profiles",
                "/api/inventory": "inventory", "/api/inventory/save": "inventory", "/api/inventory/delete": "inventory",
@@ -1746,7 +1756,31 @@ ROUTE_PERMS = {"/api/kitchen": "kitchen", "/api/report": "reports", "/api/audit"
 LOCK = {"fails": 0, "until": 0.0}
 
 
+@lru_cache(maxsize=4)
+def page_csp(page):
+    """Content-Security-Policy for index.html: only its own inline script (by hash) may run, nothing from other sites."""
+    m = re.search(rb"<script>(.*?)</script>", page, re.S)
+    js = m.group(1).replace(b"\r\n", b"\n").replace(b"\r", b"\n") if m else b""  # browsers hash it with \n line ends
+    sha = base64.b64encode(hashlib.sha256(js).digest()).decode()
+    return (f"default-src 'self'; script-src 'self' 'sha256-{sha}'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; "
+            "form-action 'self'; frame-ancestors 'none'")
+
+
+SECURITY_HEADERS = {  # on every response
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+    "Strict-Transport-Security": "max-age=31536000",  # browsers only honour it over https (the Funnel link)
+    "Cross-Origin-Opener-Policy": "same-origin",
+}
+
+
 class Handler(BaseHTTPRequestHandler):
+    server_version, sys_version = "CafePOS", ""  # don't announce the Python version
+    head_only = False
+
     def log_message(self, *a):  # tablets poll every few seconds; keep the console readable
         pass
 
@@ -1756,12 +1790,24 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in SECURITY_HEADERS.items():
+            self.send_header(k, v)
+        if ctype.startswith("text/html"):
+            self.send_header("Content-Security-Policy", page_csp(body))
         if filename:
             self.send_header("Content-Disposition", f'inline; filename="{filename}"')
         elif ctype == "application/octet-stream":
             self.send_header("Content-Disposition", f'attachment; filename="pos-backup-{date.today()}.db"')
         self.end_headers()
-        self.wfile.write(body)
+        if not self.head_only:
+            self.wfile.write(body)
+
+    def do_HEAD(self):  # health checks and scanners: headers of the page, no body
+        self.head_only = True
+        u = urlparse(self.path)
+        if u.path.startswith("/api/"):
+            return self.send({"error": "use GET or POST"}, 405)
+        self.do_GET()
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -1864,7 +1910,15 @@ def selftest():
             pass
         send_kot(con, {"order_id": oid, "lines": [{"id": pid, "qty": 2}], "note": "less spicy"})
         k = kitchen(con, {})["kots"][0]
-        assert k["lines"] == [{"name": "Paneer Tikka", "qty": 2}] and k["note"] == "less spicy"
+        assert [(l["name"], l["qty"], l["done"]) for l in k["lines"]] == [("Paneer Tikka", 2, 0)] and k["note"] == "less spicy"
+        for tick in (1, 0, 1):  # the chef ticks an item off: saved, and the ticket stays in the kitchen
+            kot_item(con, {"id": k["lines"][0]["id"], "done": tick})
+            assert kitchen(con, {})["kots"][0]["lines"][0]["done"] == tick
+        try:
+            kot_item(con, {"id": 999999, "done": 1})
+            raise AssertionError("ticked a missing item")
+        except ValueError:
+            pass
         dr = draft_bill(con, {"order_id": oid, "tip": "20"})  # Print before paying: same numbers, nothing saved
         assert (dr["subtotal"], dr["total"], dr["draft"]) == (49900, 54396, True)
         assert "(not paid yet)" in bill_ticket(dr, settings(con), 32).decode("ascii", "replace")
@@ -2124,7 +2178,7 @@ def selftest():
         o3 = get_order(con, k3["order_id"])
         assert o3["amount"] == 24950 + 4000 and {l["kot_kind"] for l in o3["lines"]} == {"kot", "served"}
         kt = next(x for x in kitchen(con, {})["kots"] if x["order_id"] == o3["id"])
-        assert kt["lines"] == [{"name": "Paneer Tikka", "qty": 1}]  # water not on the kitchen ticket
+        assert [(l["name"], l["qty"]) for l in kt["lines"]] == [("Paneer Tikka", 1)]  # water not on the kitchen ticket
         assert send_kot(con, {**w0, "client_id": "mix1", "order": {"type": "takeaway"},
                               "lines": [{"id": wid["id"], "qty": 2}]})["duplicate"]  # resend never doubles
         k4 = send_kot(con, {**w0, "order": {"type": "takeaway"}, "lines": [{"id": wid["id"], "qty": 1}]})
@@ -2254,6 +2308,9 @@ def selftest():
         assert b"\x1dv0" in raw  # logo off: still a picture (big letters), just no logo
         assert doc_path("bill", bt["id"], bt).parts[-3:] == ("Bills", bt["day"][:7], f"bill-{bt['bill_label']}.pdf")
         assert doc_path("day", "2026-11-27").parts[-3:] == ("DailyReports", "2026-11", "day-report-2026-11-27.pdf")
+        csp = page_csp(b"<p><script>\r\nlet a = 1;\r\n</script>")  # hashed with \n line ends, like browsers do
+        want = base64.b64encode(hashlib.sha256(b"\nlet a = 1;\n").digest()).decode()
+        assert f"'sha256-{want}'" in csp and "frame-ancestors 'none'" in csp
         assert doc_path("month", "2026-11").parts[-2:] == ("MonthlyReports", "month-report-2026-11.pdf")
         m = report(con, {"month": [bt["day"][:7]]})  # month report = every day of that month added up
         d1 = report(con, {"day": [bt["day"]]})
